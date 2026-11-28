@@ -5,6 +5,7 @@ import type {
   FrameworkMeta,
   Request,
   Response,
+  ResponseDescription,
 } from "filamentjs";
 import type {
   AppMeta,
@@ -32,7 +33,7 @@ function canonicalQuery(req: Request): string {
     )
     .join("&");
 }
-function fingerprint(req: Request): string {
+async function fingerprint(req: Request): Promise<string> {
   const hash = createHash("sha256");
   hash.update(req.method);
   hash.update("\0");
@@ -42,7 +43,10 @@ function fingerprint(req: Request): string {
   hash.update("\0");
   hash.update(header(req, "content-type") ?? "");
   hash.update("\0");
-  hash.update(req.body ?? Buffer.alloc(0));
+  const body = await req.body;
+  if (body === undefined)
+    throw new Error("Idempotency requires a buffered request body");
+  hash.update(body);
   return hash.digest("base64url");
 }
 function record(
@@ -87,13 +91,19 @@ function validReplay(
       typeof field === "string",
   );
 }
-async function replay(res: Response, value: IdempotencyRecord): Promise<void> {
-  res.statusCode = value.statusCode;
-  for (const [name, field] of Object.entries(value.headers))
-    res.headers.set(name, field);
-  res.headers.set("Idempotency-Replayed", "true");
-  await res.send(value.body);
+function replay(value: IdempotencyRecord): ResponseDescription {
+  return {
+    statusCode: value.statusCode,
+    headers: {
+      set: {
+        ...value.headers,
+        "Idempotency-Replayed": "true",
+      },
+    },
+    body: value.body,
+  };
 }
+
 export function setup<
   A extends FrameworkMeta & AppMeta,
   C extends BaseContext & ContextMeta,
@@ -111,14 +121,11 @@ export function setup<
     throw new RangeError("idempotency TTL and body limit must be positive");
   async function idempotencyMiddleware(
     req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
+  ): Promise<void | ResponseDescription> {
     const config = req.endpointMeta.idempotency;
     if (config === false || config === undefined) return;
     if (req.method !== "POST" && req.method !== "PATCH") {
-      res.statusCode = 500;
-      await res.send("Idempotency configuration error");
-      return;
+      return { statusCode: 500, body: "Idempotency configuration error" };
     }
     const raw = req.headers.get("idempotency-key");
     const key = Array.isArray(raw)
@@ -128,30 +135,24 @@ export function setup<
       : (raw ?? undefined);
     if (key === undefined) {
       if (config.required !== false) {
-        res.statusCode = 400;
-        await res.send("Idempotency-Key is required");
+        return { statusCode: 400, body: "Idempotency-Key is required" };
       }
       return;
     }
     if (key.length < 1 || key.length > 255 || !/^[\x21-\x7E]+$/.test(key)) {
-      res.statusCode = 400;
-      await res.send("Invalid Idempotency-Key");
-      return;
+      return { statusCode: 400, body: "Invalid Idempotency-Key" };
     }
     const ttl = config.ttlSeconds ?? ttlDefault;
     if (!Number.isSafeInteger(ttl) || ttl < 1) {
-      res.statusCode = 500;
-      await res.send("Idempotency configuration error");
-      return;
+      return { statusCode: 500, body: "Idempotency configuration error" };
     }
     const scope = await options.resolveScope(req);
     if (!scope || scope.length > 1024 || scope.includes("\0")) {
-      res.statusCode = 401;
-      await res.send("Idempotency scope unavailable");
-      return;
+      return { statusCode: 401, body: "Idempotency scope unavailable" };
     }
     const scoped = `${scope}\0${req.method}\0${req.path}`;
-    const print = fingerprint(req);
+    const print = await fingerprint(req);
+    req.signal.throwIfAborted();
     try {
       const result = await options.store.acquire(
         scoped,
@@ -160,20 +161,21 @@ export function setup<
         ttl * 1_000,
       );
       if (result.status === "conflict") {
-        res.statusCode = 409;
-        await res.send("Idempotency-Key conflicts with an earlier request");
-        return;
+        return {
+          statusCode: 409,
+          body: "Idempotency-Key conflicts with an earlier request",
+        };
       }
       if (result.status === "in-progress") {
-        res.statusCode = 409;
-        await res.send("An operation with this Idempotency-Key is in progress");
-        return;
+        return {
+          statusCode: 409,
+          body: "An operation with this Idempotency-Key is in progress",
+        };
       }
       if (result.status === "replay") {
         if (!validReplay(result.record, print, maximum))
           throw new Error("idempotency store returned an invalid replay");
-        await replay(res, result.record);
-        return;
+        return replay(result.record);
       }
       if (
         result.status !== "acquired" ||
@@ -183,22 +185,17 @@ export function setup<
         result.token.includes("\u0000")
       )
         throw new Error("idempotency store returned an invalid acquisition");
-      res.streaming = false;
-      const state = (req.context.idempotency = {
+      req.context.idempotency = {
         scope: scoped,
         key,
         fingerprint: print,
         token: result.token,
         ttlMs: ttl * 1_000,
-        captured: [] as Buffer[],
         completed: false,
-      });
-      res.on("send", (data) => state.captured.push(Buffer.from(data)));
-      res.on("sendChunk", (data) => state.captured.push(Buffer.from(data)));
+      };
     } catch (error) {
       options.onError?.(error);
-      res.statusCode = 503;
-      await res.send("Idempotency store unavailable");
+      return { statusCode: 503, body: "Idempotency store unavailable" };
     }
   }
   async function idempotencyCapture(
@@ -234,7 +231,7 @@ export function setup<
     res: Response,
   ): Promise<void> {
     const state = req.context.idempotency;
-    if (!state || state.completed) return;
+    if (!state || state.completed || !state.captured || res.streaming) return;
     const body = Buffer.concat(state.captured);
     if (body.byteLength > maximum) {
       options.onError?.(
@@ -259,6 +256,27 @@ export function setup<
   }
   app.use(idempotencyMiddleware);
   app.onTransform(idempotencyCapture);
+  // Error responses bypass transformers; capture their emitted final bytes.
+  app.onError((_error, req, res) => {
+    const state = req.context.idempotency;
+    if (!state || state.completed) return;
+    const captured: Buffer[] = [];
+    state.captured = captured;
+    let bytes = 0;
+    const capture = (data: Buffer) => {
+      if (!state.captured) return;
+      bytes += data.byteLength;
+      if (bytes > maximum) {
+        captured.length = 0;
+        delete state.captured;
+        options.onError?.(new Error("Idempotent response exceeded limit"));
+        return;
+      }
+      captured.push(Buffer.from(data));
+    };
+    res.on("send", capture);
+    res.on("sendChunk", capture);
+  });
   app.onFinalize(idempotencyFinalizer);
   installed.add(app);
 }

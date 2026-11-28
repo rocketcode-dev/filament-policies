@@ -4,6 +4,9 @@ Negotiate explicit JSON responses as JSON or YAML, with conservative opt-in
 JSONP support. The policy handles media ranges and quality values before a
 buffered transformer serializes the selected representation.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Correct `Accept` quality, specificity, wildcard, and exclusion handling.
@@ -31,7 +34,7 @@ setup(app, { allowed: ["json", "yaml"], default: "json" });
 app.get("/profile", async (_req, res) => res.json({ id: 1 }));
 ```
 
-Requires Node 24+ and the exact supported peer `filamentjs@0.6.0`.
+Requires Node 24+ and the exact supported peer `filamentjs@0.7.0`.
 
 ## How it works and options
 
@@ -64,6 +67,11 @@ Negotiation middleware can stop with 400 or 406 before the route. Codec errors
 enter Filament's error flow without reflecting the payload. Register this
 before cache or idempotency so their later transformers capture final bytes.
 YAML is the only production dependency; XML/TOML remain intentionally absent.
+
+## Request body and registration order
+
+Does not consume the request body. Negotiation uses the method, headers, and
+query; transformation reads and rewrites only the response body.
 
 ## Development and demo
 

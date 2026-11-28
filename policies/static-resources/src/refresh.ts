@@ -11,7 +11,10 @@ export function parseRefreshInterval(
       throw new RangeError(
         "refresh seconds must be a non-negative safe integer",
       );
-    return value * 1_000;
+    const result = value * 1_000;
+    if (!Number.isSafeInteger(result))
+      throw new RangeError("refresh duration is too large");
+    return result;
   }
   const match = /^(\d+)(s|m|h)$/.exec(value);
   if (match === null)

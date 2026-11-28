@@ -20,6 +20,7 @@ export interface ResourceMetadata {
 export interface ResourceStore {
   list(): Promise<readonly ResourceMetadata[]>;
   metadata(key: string): Promise<ResourceMetadata | undefined>;
+  /** Return exactly the representation described by metadata, or reject. */
   read(key: string, metadata: ResourceMetadata): Promise<Buffer>;
 }
 
@@ -47,6 +48,7 @@ export interface SetupResult {
 }
 
 export interface FileSystemStoreOptions {
+  /** Trusted asset tree; hostile local writers are outside the contract. */
   readonly root: string;
   readonly followSymlinks?: boolean;
   readonly includeDotfiles?: boolean;

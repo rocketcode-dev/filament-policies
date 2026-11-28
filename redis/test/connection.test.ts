@@ -92,3 +92,78 @@ test("validates the PING reply", async () => {
   const connection = createRedisConnection({ client });
   await assert.rejects(connection.ping(), /Unexpected/);
 });
+
+test("pending work is bounded even after the caller times out", async () => {
+  const client = new FakeClient();
+  client.isOpen = client.isReady = true;
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<unknown>();
+  client.eval = () => { entered.resolve(); return pending.promise; };
+  const connection = createRedisConnection({
+    client, commandTimeoutMs: 20, maxPendingCommands: 1,
+  });
+  const request = connection.eval("return 1", { keys: [], arguments: [] });
+  await entered.promise;
+  await assert.rejects(request, /timed out/);
+  await assert.rejects(
+    connection.eval("return 1", { keys: [], arguments: [] }), /capacity/,
+  );
+  pending.resolve(1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const closing = connection.close();
+  assert.equal(connection.close(), closing);
+  await closing;
+  assert.equal(client.destroyed, false);
+});
+
+test("closing rejects an opening wait without taking injected ownership", async () => {
+  const client = new FakeClient();
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  client.connect = async () => {
+    entered.resolve();
+    await pending.promise;
+    client.isOpen = client.isReady = true;
+  };
+  const connection = createRedisConnection({ client });
+  const opening = connection.open();
+  await entered.promise;
+  await connection.close();
+  await assert.rejects(opening, /closed/);
+  pending.resolve();
+  assert.equal(client.destroyed, false);
+  await assert.rejects(connection.open(), /closed/);
+});
+
+test("error-exporter failures use a redacted fallback", async (t) => {
+  const messages: string[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => {
+    messages.push(args.map(String).join(" "));
+  });
+  for (const asynchronous of [false, true]) {
+    const client = new FakeClient();
+    createRedisConnection({
+      client,
+      onError() {
+        if (asynchronous) return Promise.reject(new Error("private-marker"));
+        throw new Error("private-marker");
+      },
+    });
+    client.listener?.(new Error("connection-secret"));
+  }
+  const client = new FakeClient();
+  createRedisConnection({ client });
+  client.listener?.(new Error("connection-secret"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(messages.length, 3);
+  assert.ok(messages.every((message) => !/secret|private/.test(message)));
+});
+
+test("connection limits must be positive and timer safe", () => {
+  for (const key of [
+    "connectTimeoutMs", "commandTimeoutMs",
+    "maxPendingCommands",
+  ]) {
+    assert.throws(() => createRedisConnection({ [key]: 0 }), /positive/);
+  }
+});

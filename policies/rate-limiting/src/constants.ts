@@ -1,0 +1,1 @@
+export const MAX_WIRE_INTEGER = 999_999_999_999_999;

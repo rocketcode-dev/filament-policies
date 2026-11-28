@@ -1,3 +1,4 @@
+import { MAX_WIRE_INTEGER } from "./constants.js";
 import type {
   AppMeta, BucketCharge, ContextMeta, FixedWindowLimit, LimitDecision, Plan,
   RateLimitDecision, RateLimitEndpointOptions, RateLimitStore, SetupOptions,
@@ -22,7 +23,9 @@ const isArrayOf = <T>(value: unknown, guard: (value: unknown) => value is T): va
 
 export function isFixedWindowLimit(value: unknown): value is FixedWindowLimit {
   return isObject(value) && isName(value.id) &&
-    isPositiveInteger(value.capacity) && isPositiveInteger(value.windowSeconds);
+    isPositiveInteger(value.capacity) && value.capacity <= MAX_WIRE_INTEGER &&
+    isPositiveInteger(value.windowSeconds) &&
+    Number.isSafeInteger(value.windowSeconds * 1_000);
 }
 
 export function isPlan(value: unknown): value is Plan {
@@ -52,9 +55,13 @@ export function isAppMeta(value: unknown): value is AppMeta {
 export function isLimitDecision(value: unknown): value is LimitDecision {
   return isObject(value) && typeof value.policy === "string" &&
     /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value.policy) &&
-    isPositiveInteger(value.capacity) && isPositiveInteger(value.windowSeconds) &&
+    isPositiveInteger(value.capacity) && value.capacity <= MAX_WIRE_INTEGER &&
+    isPositiveInteger(value.windowSeconds) &&
+    Number.isSafeInteger(value.windowSeconds * 1_000) &&
     isNonnegativeInteger(value.remaining) && value.remaining <= value.capacity &&
-    isNonnegativeInteger(value.resetAfterSeconds) && typeof value.violated === "boolean";
+    isNonnegativeInteger(value.resetAfterSeconds) &&
+    value.resetAfterSeconds <= MAX_WIRE_INTEGER &&
+    typeof value.violated === "boolean";
 }
 
 export function isRateLimitDecision(value: unknown): value is RateLimitDecision {

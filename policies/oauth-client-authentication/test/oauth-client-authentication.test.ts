@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createApp,
+  HttpError,
   type ContextMeta as BaseContext,
   type FrameworkMeta,
 } from "filamentjs";
@@ -170,4 +171,41 @@ test("requires explicit transport handling and rejects duplicate setup", () => {
   };
   setup(server, options);
   assert.throws(() => setup(server, options), /already installed/);
+});
+
+
+test("preserves upload errors without policy side effects", async (t) => {
+  let calls = 0;
+  const server = app();
+  server.onRequestBodyEnd(() => {
+    throw new HttpError(422, "Rejected upload");
+  });
+  setup(server, {
+    allowInsecureDevelopment: true,
+    authenticate: () => {
+      calls++;
+      return { clientId: "client" };
+    },
+    onError: () => { calls++; },
+  });
+  server.post(
+    "/reject",
+    { oauthClientAuthentication: {} },
+    async (_req, res) => { calls++; await res.end(); },
+  );
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/reject`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization:
+        `Basic ${Buffer.from("client:secret").toString("base64")}`,
+      "Idempotency-Key": "rejected",
+    },
+    body: "grant_type=authorization_code&client_id=client",
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { error: "Rejected upload" });
+  assert.equal(calls, 0);
 });

@@ -28,6 +28,8 @@ export interface RedisRateLimitStore {
 }
 export interface RedisRateLimitStoreOptions {
   readonly keyspace?: RedisKeyspace;
+  /** Maximum counters in an atomic batch; defaults to 4,096. */
+  readonly maxCharges?: number;
 }
 
 const SCRIPT = `
@@ -41,14 +43,25 @@ for i, key in ipairs(KEYS) do
   local window = tonumber(ARGV[offset + 2])
   local cost = tonumber(ARGV[offset + 3])
   local values = redis.call('HMGET', key, 'count', 'reset')
-  local count = tonumber(values[1]) or 0
-  local reset = tonumber(values[2]) or 0
+  local count = tonumber(values[1])
+  local reset = tonumber(values[2])
+  if values[1] or values[2] then
+    if not count or not reset or count < 0 or reset < 0 or
+      count ~= math.floor(count) or reset ~= math.floor(reset) or
+      count > 9007199254740991 or reset > 9007199254740991 then
+      return redis.error_reply('Invalid rate-limit counter')
+    end
+  else
+    count = 0; reset = 0
+  end
   if reset <= now then
     count = 0
     reset = (math.floor(now / window) + 1) * window
   end
   local violated = 0
-  if count + cost > capacity then violated = 1; denied = 1 end
+  if cost > capacity or count > capacity - cost then
+    violated = 1; denied = 1
+  end
   states[i] = { count, reset, capacity, window, cost, violated }
 end
 local reply = { denied == 0 and 1 or 0 }
@@ -68,8 +81,8 @@ return reply
 `;
 
 function integer(value: unknown, label: string): number {
-  const result = typeof value === "number" ? value : Number(value);
-  if (!Number.isSafeInteger(result) || result < 0)
+  const result = value;
+  if (typeof result !== "number" || !Number.isSafeInteger(result) || result < 0)
     throw new Error(`Invalid Redis rate-limit ${label} reply`);
   return result;
 }
@@ -81,11 +94,15 @@ export function createRedisRateLimitStore(
   options: RedisRateLimitStoreOptions = {},
 ): RedisRateLimitStore {
   const keyspace = options.keyspace ?? createRedisKeyspace();
+  const maximum = options.maxCharges ?? 4_096;
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new RangeError("maxCharges must be a positive safe integer");
   return {
     async consume(charges) {
+      if (charges.length > maximum)
+        throw new RangeError("rate-limit batch exceeds maxCharges");
       if (charges.length === 0)
         throw new TypeError("at least one rate-limit charge is required");
-      await connection.open();
       const subjects = charges.map((charge) =>
         charge.key.slice(charge.key.lastIndexOf("\u0000") + 1),
       );
@@ -97,10 +114,11 @@ export function createRedisRateLimitStore(
         if (
           ![charge.capacity, charge.windowSeconds, charge.cost].every(
             (value) => Number.isSafeInteger(value) && value > 0,
-          )
+          ) ||
+          !Number.isSafeInteger(charge.windowSeconds * 1_000)
         )
           throw new RangeError(
-            "rate-limit numeric fields must be positive safe integers",
+            "rate-limit fields and window milliseconds must be safe integers",
           );
       const subjectTag = digest(subjects[0]!);
       const keys = charges.map((charge) => {
@@ -112,29 +130,40 @@ export function createRedisRateLimitStore(
           ...components,
         );
       });
+      if (new Set(keys).size !== keys.length)
+        throw new TypeError("an atomic rate-limit batch repeats a counter");
       const args = charges.flatMap((charge) => [
         String(charge.capacity),
         String(charge.windowSeconds * 1_000),
         String(charge.cost),
       ]);
-      const raw = await connection.client.eval(SCRIPT, {
+      const raw = await connection.eval(SCRIPT, {
         keys,
         arguments: args,
       });
       if (!Array.isArray(raw) || raw.length !== 1 + charges.length * 3)
         throw new Error("Invalid Redis rate-limit script reply");
-      const allowed = integer(raw[0], "allowed") === 1;
+      if (raw[0] !== 0 && raw[0] !== 1)
+        throw new Error("Invalid Redis rate-limit allowed reply");
+      const allowed = raw[0] === 1;
       const limits = charges.map((charge, index) => {
         const offset = 1 + index * 3;
+        if (raw[offset + 2] !== 0 && raw[offset + 2] !== 1)
+          throw new Error("Invalid Redis rate-limit violated reply");
+        const remaining = integer(raw[offset], "remaining");
+        if (remaining > charge.capacity)
+          throw new Error("Invalid Redis rate-limit remaining reply");
         return Object.freeze({
           policy: charge.policy,
           capacity: charge.capacity,
           windowSeconds: charge.windowSeconds,
-          remaining: integer(raw[offset], "remaining"),
+          remaining,
           resetAfterSeconds: integer(raw[offset + 1], "reset"),
           violated: integer(raw[offset + 2], "violated") === 1,
         });
       });
+      if (allowed !== !limits.some((limit) => limit.violated))
+        throw new Error("Invalid Redis rate-limit decision coherence");
       return Object.freeze({ allowed, limits: Object.freeze(limits) });
     },
     close() {},

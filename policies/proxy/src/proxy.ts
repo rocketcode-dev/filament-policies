@@ -239,6 +239,11 @@ export function setup<A extends FrameworkMeta, C extends ContextMeta>(
       req: Request<A, C>,
       res: Response,
     ): Promise<void> {
+      // Validate the upload before starting upstream work or its timeout.
+      const requestBody = await req.body;
+      if (requestBody === undefined)
+        throw new Error("Proxy requires a buffered request body");
+      req.signal.throwIfAborted();
       const path = rewrite(route.upstreamPath ?? req.path, req);
       const target = new URL(
         `${upstream.basePath}${path}${route.forwardQuery === false ? "" : query(req)}`,
@@ -255,16 +260,20 @@ export function setup<A extends FrameworkMeta, C extends ContextMeta>(
             method: req.method,
             headers: requestHeaders(req, reqAllowed, upstream.headers),
             redirect: "manual",
-            signal: abort.signal,
+            signal: AbortSignal.any([req.signal, abort.signal]),
           };
-          if (req.body !== undefined) init.body = req.body;
+          if (req.method !== "GET" && req.method !== "HEAD") {
+            init.body = requestBody;
+          }
           const upstreamResponse = await (options.fetch ?? fetch)(target, init);
+          req.signal.throwIfAborted();
           lastStatus = upstreamResponse.status;
           if (attempt < retries && retryable(req.method, lastStatus)) {
             await upstreamResponse.body?.cancel();
             continue;
           }
           const body = await boundedBody(upstreamResponse, maximum, abort);
+          req.signal.throwIfAborted();
           res.statusCode = upstreamResponse.status;
           for (const name of resAllowed) {
             const value = upstreamResponse.headers.get(name);
@@ -279,6 +288,7 @@ export function setup<A extends FrameworkMeta, C extends ContextMeta>(
           else await res.send(body);
           return;
         } catch (error) {
+          req.signal.throwIfAborted();
           options.onError?.(error, {
             route: route.path,
             upstream: route.upstream,

@@ -6,6 +6,7 @@ import type {
   FrameworkMeta,
   Request,
   Response,
+  ResponseDescription,
 } from "filamentjs";
 import type {
   AppMeta,
@@ -233,16 +234,15 @@ async function redirect(
   res.headers.set("Location", target.toString());
   await res.end();
 }
-function form(req: Request): URLSearchParams {
+function form(req: Request, body: Buffer): URLSearchParams {
   const type = req.headers.get("content-type");
   if (
     typeof type !== "string" ||
     !type.toLowerCase().startsWith("application/x-www-form-urlencoded") ||
-    !req.body ||
-    req.body.byteLength > 16_384
+    body.byteLength > 16_384
   )
     throw new InputError("invalid_request");
-  return new URLSearchParams(req.body.toString("utf8"));
+  return new URLSearchParams(body?.toString("utf8") ?? "");
 }
 function formOne(
   params: URLSearchParams,
@@ -276,18 +276,26 @@ function bearer(req: Request): string | undefined {
   const match = /^Bearer ([A-Za-z0-9._~-]{32,512})$/.exec(text);
   return match?.[1];
 }
-async function bearerError(
-  res: Response,
+function bearerError(
   error: "invalid_token" | "insufficient_scope",
-  status: number,
+  statusCode: number,
   scope?: readonly string[],
-): Promise<void> {
-  res.statusCode = status;
-  noStore(res);
-  const suffix = scope?.length ? `, scope=\"${scope.join(" ")}\"` : "";
-  res.headers.set("WWW-Authenticate", `Bearer error=\"${error}\"${suffix}`);
-  await res.json({ error });
+): ResponseDescription {
+  const suffix = scope?.length ? `, scope="${scope.join(" ")}"` : "";
+  return {
+    statusCode,
+    headers: {
+      set: {
+        "Cache-Control": "no-store",
+        Pragma: "no-cache",
+        "Referrer-Policy": "no-referrer",
+        "WWW-Authenticate": `Bearer error="${error}"${suffix}`,
+      },
+    },
+    json: { error },
+  };
 }
+
 function randomOpaque(): string {
   return randomBytes(32).toString("base64url");
 }
@@ -429,29 +437,24 @@ export function setup<
   }
   async function oauthBearerAuthentication(
     req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
+  ): Promise<void | ResponseDescription> {
     const config = req.endpointMeta.oauthAuthorizationCode;
     if (config === false || config === undefined) return;
     if (!(await secure(req))) {
-      await bearerError(res, "invalid_token", 401);
-      return;
+      return bearerError("invalid_token", 401);
     }
     const token = bearer(req);
     if (!token) {
-      await bearerError(res, "invalid_token", 401);
-      return;
+      return bearerError("invalid_token", 401);
     }
     try {
       const stored = await options.store.getToken(token);
       if (!stored || !validToken(stored) || stored.expiresAt <= now()) {
-        await bearerError(res, "invalid_token", 401);
-        return;
+        return bearerError("invalid_token", 401);
       }
       const required = config.requiredScopes ?? [];
       if (required.some((scope) => !stored.scopes.includes(scope))) {
-        await bearerError(res, "insufficient_scope", 403, required);
-        return;
+        return bearerError("insufficient_scope", 403, required);
       }
       req.context.user = immutableUser(stored.user);
       req.context.oauth = {
@@ -460,7 +463,7 @@ export function setup<
       };
     } catch (error) {
       options.onError?.(error);
-      await bearerError(res, "invalid_token", 401);
+      return bearerError("invalid_token", 401);
     }
   }
   async function authorizationEndpoint(
@@ -595,8 +598,12 @@ export function setup<
       await jsonError(res, "invalid_request");
       return;
     }
+    const body = await req.body;
+    req.signal.throwIfAborted();
     try {
-      const params = form(req);
+      if (body === undefined)
+        throw new Error("OAuth token exchange requires a buffered body");
+      const params = form(req, body);
       if (formOne(params, "grant_type") !== "authorization_code") {
         await jsonError(res, "unsupported_grant_type");
         return;

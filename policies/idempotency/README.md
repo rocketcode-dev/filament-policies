@@ -4,6 +4,9 @@ Atomic `Idempotency-Key` protection for explicitly marked POST and PATCH
 endpoints. Matching retries replay final response bytes, while changed or
 concurrent duplicates stop before the operation executes again.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Atomic lease acquisition and ownership-checked final response persistence.
@@ -44,7 +47,7 @@ app.post(
 // On shutdown: await app.close(); await store.close();
 ```
 
-Requires Node 24+ and the exact supported peer `filamentjs@0.6.0`.
+Requires Node 24+ and the exact supported peer `filamentjs@0.7.0`.
 
 ## How it works and options
 
@@ -57,10 +60,10 @@ exact request bytes. `resolveScope(req)` must
 provide an authenticated tenant/principal namespace; no client forwarding
 header is trusted. Pre-execution validation/conflict responses are not stored.
 
-Once execution begins, every completed response—including 4xx and 5xx—is
-retained and replayed. This prevents an ambiguous error from causing duplicate
+Completed buffered route and captured error responses, including 4xx and 5xx,
+are retained and replayed. This prevents an ambiguous error from causing duplicate
 side effects. Safe representation headers are retained; `Set-Cookie`,
-hop-by-hop, date, and per-request fields are not. Protected responses are forced
+hop-by-hop, date, and per-request fields are not. Protected request and response bodies must remain
 buffered and bounded. Register output-format before idempotency so idempotency's
 later transformer captures final representation bytes.
 
@@ -88,8 +91,18 @@ followed by `SET` is unsafe.
 Resolve authentication/tenant scope before this policy. Register output-format
 before it so idempotency captures negotiated final bytes. Middleware can stop
 with 400, 401, 409, 500, or 503; replay adds `Idempotency-Replayed: true`.
-Filament 0.6 cannot prevent a handler from switching a forced-buffered response
-back to streaming, so protected handlers must not do so.
+Register this policy before error handlers so it can capture their output.
+Later terminal middleware bypasses capture; place such policies before
+idempotency. Streaming responses are unsupported and leave the lease pending
+until expiry, as do uncaptured responses. Middleware no longer receives a
+response object, so this policy cannot force handlers into buffered mode.
+
+## Request body and registration order
+
+Consumes the buffered request body on protected requests with an accepted
+key and scope, awaiting `req.body` to fingerprint the exact bytes. Register
+authentication, authorisation, and rate limiting before this policy. Streaming
+request bodies are unsupported.
 
 ## Development and demo
 

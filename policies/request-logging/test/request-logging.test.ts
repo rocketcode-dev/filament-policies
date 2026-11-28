@@ -197,3 +197,121 @@ test("invalid options fail during setup", () => {
     /options\.sink must be a function/,
   );
 });
+
+for (const hook of ["sink", "onSkip", "onError"] as const) {
+  test(`pending ${hook} does not delay finalization`, async (t) => {
+    const entered = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
+    const later = Promise.withResolvers<void>();
+    const app = createTestApp();
+    t.after(() => pending.resolve());
+    setup(app, {
+      sink() {
+        if (hook === "onError") throw new Error("sink unavailable");
+        entered.resolve();
+        return pending.promise;
+      },
+      onSkip() {
+        entered.resolve();
+        return pending.promise;
+      },
+      onError() {
+        entered.resolve();
+        return pending.promise;
+      },
+    });
+    app.onFinalize(() => { later.resolve(); });
+    app.get(
+      "/pending",
+      { requestLogging: hook === "onSkip" ? false : {} },
+      async (_req, res) => { await res.end(); },
+    );
+    const port = await app.listen(0);
+    t.after(() => app.close());
+    const response = await fetch(`http://127.0.0.1:${port}/pending`);
+    await response.arrayBuffer();
+    await entered.promise;
+    assert.equal(
+      await Promise.race([
+        later.promise.then(() => true),
+        new Promise<boolean>((resolve) => setImmediate(resolve, false)),
+      ]),
+      true,
+    );
+    // Shutdown must finish while delivery remains pending.
+    await app.close();
+  });
+}
+
+test("detached asynchronous sink rejection reaches onError", async (t) => {
+  const failure = Promise.withResolvers<string>();
+  const app = createTestApp();
+  setup(app, {
+    async sink() {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      throw new Error("asynchronous delivery failure");
+    },
+    onError(_error, stage) { failure.resolve(stage); },
+  });
+  app.get("/rejected", async (_req, res) => { await res.end(); });
+  const port = await app.listen(0);
+  t.after(() => app.close());
+  await fetch(`http://127.0.0.1:${port}/rejected`);
+  assert.equal(await failure.promise, "sink");
+});
+
+test("delivery saturation drops logs without delaying requests", async (t) => {
+  const entered = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  const overflow = Promise.withResolvers<void>();
+  let deliveries = 0;
+  const app = createTestApp();
+  setup(app, {
+    maxPendingRecords: 1,
+    sink() {
+      deliveries++;
+      entered.resolve();
+      return pending.promise;
+    },
+    onSkip(reason) {
+      if (reason === "delivery-capacity") overflow.resolve();
+    },
+  });
+  app.get("/log", async (_req, res) => { await res.end(); });
+  const port = await app.listen(0);
+  t.after(async () => { pending.resolve(); await app.close(); });
+  await fetch(`http://127.0.0.1:${port}/log`);
+  await entered.promise;
+  const responses = await Promise.all(Array.from({ length: 10 }, () =>
+    fetch(`http://127.0.0.1:${port}/log`),
+  ));
+  assert.ok(responses.every((response) => response.status === 200));
+  await overflow.promise;
+  assert.equal(deliveries, 1);
+  await app.close();
+});
+
+test("formatter escapes Unicode separators and C1 controls", () => {
+  const line = formatRequestLog({
+    requestId: "id", method: "GET", path: "/a\u0085b\u2028c\u2029d",
+    statusCode: 200, mode: "buffered", latencyMs: 0,
+  });
+  assert.ok(line.includes("/a\\u0085b\\u2028c\\u2029d"));
+  assert.throws(() => setup(createTestApp(), { maxPendingRecords: 0 }),
+    /positive/);
+});
+
+test("a failing clock is reported outside request finalization", async (t) => {
+  const failure = Promise.withResolvers<string>();
+  const app = createTestApp();
+  setup(app, {
+    now() { throw new Error("clock failed"); },
+    sink() { assert.fail("no record with a failed clock"); },
+    onError(_error, stage) { failure.resolve(stage); },
+  });
+  app.get("/clock", async (_req, res) => { await res.end(); });
+  const port = await app.listen(0);
+  t.after(() => app.close());
+  assert.equal((await fetch(`http://127.0.0.1:${port}/clock`)).status, 200);
+  assert.equal(await failure.promise, "diagnostic");
+});

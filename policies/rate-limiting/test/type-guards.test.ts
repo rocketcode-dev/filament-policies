@@ -44,3 +44,28 @@ test("optional fields and callbacks follow the exported contracts", () => {
   assert.equal(api.isSetupOptions({ ...setup, plans: Object.create({ basic: plan }) }), false);
   assert.equal(api.isRateLimitDecision({ allowed: false, limits: [{ ...decision, violated: true }] }), true);
 });
+
+test("window guards bound the converted millisecond duration", () => {
+  const maximum = Math.floor(Number.MAX_SAFE_INTEGER / 1_000);
+  assert.equal(
+    api.isFixedWindowLimit({ ...limit, windowSeconds: maximum }), true,
+  );
+  assert.equal(
+    api.isFixedWindowLimit({ ...limit, windowSeconds: maximum + 1 }), false,
+  );
+});
+
+test("quota configuration fits HTTP structured integers", () => {
+  assert.equal(api.isLimitDecision({
+    ...decision, resetAfterSeconds: 1_000_000_000_000_000,
+  }), false);
+  assert.equal(api.isLimitDecision({
+    ...decision, windowSeconds: Number.MAX_SAFE_INTEGER,
+  }), false);
+  assert.equal(api.isFixedWindowLimit({
+    ...limit, capacity: 999_999_999_999_999,
+  }), true);
+  assert.equal(api.isFixedWindowLimit({
+    ...limit, capacity: 1_000_000_000_000_000,
+  }), false);
+});

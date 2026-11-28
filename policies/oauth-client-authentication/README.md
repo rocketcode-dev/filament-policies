@@ -5,6 +5,9 @@ endpoints using strict `client_secret_basic`. Only verified minimal client
 identity enters the OAuth-owned request context; the presented secret is never
 retained there, and OAuth protocol details never enter foundation user data.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Strict OAuth Basic parsing and form decoding with bounded credentials.
@@ -52,7 +55,7 @@ declare function verifySecretInConstantTime(
 ): Promise<{ clientId: string } | undefined>;
 ```
 
-Requires Node 24+ and `filamentjs@0.6.0`.
+Requires Node 24+ and `filamentjs@0.7.0`.
 
 ## How it works and options
 
@@ -67,7 +70,7 @@ constant-time work for known and unknown client IDs so existence is not exposed
 through timing. Plaintext secret storage is discouraged. Failed authentication
 should be rate-limited with a safe pre-authentication key.
 
-Filament 0.6 does not expose TLS state on `Request`. Production setup therefore
+Filament 0.7 does not expose TLS state on `Request`. Production setup therefore
 requires `assertSecureTransport(req)`, normally backed by trusted deployment
 context established before this policy. `allowInsecureDevelopment` is an
 explicit local-demo escape hatch and must not be enabled in production. Do not
@@ -92,11 +95,23 @@ foundation peer.
 | `ContextMeta` | OAuth-owned root `oauth.client` context for cooperating OAuth policies. |
 | `SetupOptions.authenticate` | Application-owned constant-time credential verifier. |
 
+Form uploads must remain buffered so body credentials can be checked.
 The middleware runs before marked protocol routes and can stop with 401. It
 does not authenticate resource owners, grant scopes, issue tokens, or transform
 responses. Put a safe pre-authentication rate limit before it if needed;
 authorization-code token processing follows it. Store/hook errors fail closed
 and are reported through `onError` without exposing the presented credential.
+
+## Request body and registration order
+
+Consumes the buffered request body when checking form-encoded requests for
+simultaneous body credentials. Requests rejected before that check, and
+non-form requests, do not consume it.
+
+Register this authentication policy before the first other middleware that
+consumes the request body. On form requests, this policy may itself be the
+first consumer; register body-independent access checks and rate limiting
+before it when they must take priority over body validation.
 
 ## Development and demo
 

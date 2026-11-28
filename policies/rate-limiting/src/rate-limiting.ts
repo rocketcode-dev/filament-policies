@@ -3,8 +3,9 @@ import type {
   ContextMeta as BaseContext,
   FrameworkMeta,
   Request,
-  Response,
+  ResponseDescription,
 } from "filamentjs";
+import { MAX_WIRE_INTEGER } from "./constants.js";
 import type {
   AppMeta,
   ContextMeta,
@@ -16,12 +17,19 @@ import type {
 } from "./types.js";
 const installed = new WeakSet<object>();
 const NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const QUOTA_PROBLEM =
+  "https://iana.org/assignments/http-problem-types#quota-exceeded";
 function validateLimit(limit: FixedWindowLimit): void {
   if (!NAME.test(limit.id)) throw new TypeError("limit id is invalid");
-  if (!Number.isSafeInteger(limit.capacity) || limit.capacity < 1)
-    throw new RangeError("limit capacity must be positive");
-  if (!Number.isSafeInteger(limit.windowSeconds) || limit.windowSeconds < 1)
-    throw new RangeError("limit windowSeconds must be positive");
+  if (!Number.isSafeInteger(limit.capacity) || limit.capacity < 1 ||
+    limit.capacity > MAX_WIRE_INTEGER)
+    throw new RangeError("limit capacity must fit a positive HTTP integer");
+  if (
+    !Number.isSafeInteger(limit.windowSeconds) ||
+    limit.windowSeconds < 1 ||
+    !Number.isSafeInteger(limit.windowSeconds * 1_000)
+  )
+    throw new RangeError("limit window milliseconds must be positive and safe");
 }
 function validatePlans(plans: Readonly<Record<string, Plan>>): void {
   if (Object.keys(plans).length === 0)
@@ -86,6 +94,7 @@ function validDecision(
       limit.remaining > limit.capacity ||
       !Number.isSafeInteger(limit.resetAfterSeconds) ||
       limit.resetAfterSeconds < 0 ||
+      limit.resetAfterSeconds > MAX_WIRE_INTEGER ||
       typeof limit.violated !== "boolean"
     )
       return false;
@@ -99,50 +108,70 @@ export function setup<
   if (installed.has(app))
     throw new Error("rate-limiting is already installed on this application");
   validatePlans(options.plans);
+  const plans = structuredClone(options.plans);
+  const report = (error: unknown) => {
+    try {
+      Promise.resolve(options.onError?.(error)).catch(() => {
+        console.error("Rate-limit error callback failed");
+      });
+    } catch {
+      console.error("Rate-limit error callback failed");
+    }
+  };
   if (
     options.defaultPlan !== undefined &&
-    options.plans[options.defaultPlan] === undefined
+    !Object.hasOwn(plans, options.defaultPlan)
   )
     throw new TypeError("defaultPlan is unknown");
   async function rateLimitingMiddleware(
     req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
+  ): Promise<void | ResponseDescription> {
     const endpoint = req.endpointMeta.rateLimiting;
     if (endpoint === false || endpoint === undefined) return;
-    const resolvedPlan = await options.resolvePlan?.(req);
+    let resolvedPlan: string | undefined;
+    let subject: string | undefined;
+    try {
+      resolvedPlan = await options.resolvePlan?.(req);
+      req.signal.throwIfAborted();
+      subject = await options.resolveSubject(req);
+      req.signal.throwIfAborted();
+    } catch (error) {
+      req.signal.throwIfAborted();
+      report(error);
+      return { statusCode: 503, body: "Rate-limit identity unavailable" };
+    }
     const planName = resolvedPlan ?? endpoint.plan ?? options.defaultPlan;
-    const subject = await options.resolveSubject(req);
     if (
-      planName === undefined ||
-      subject === undefined ||
+      typeof planName !== "string" ||
+      typeof subject !== "string" ||
       subject.length === 0 ||
       subject.length > 512 ||
       subject.includes("\u0000")
     ) {
-      res.statusCode = 401;
-      await res.send("Rate-limit identity or plan unavailable");
-      return;
+      return {
+        statusCode: 401,
+        body: "Rate-limit identity or plan unavailable",
+      };
     }
-    const plan = options.plans[planName];
+    const plan = Object.hasOwn(plans, planName) ? plans[planName] : undefined;
     if (plan === undefined) {
-      res.statusCode = 500;
-      await res.send("Rate-limit configuration error");
-      return;
+      return { statusCode: 500, body: "Rate-limit configuration error" };
     }
     try {
       const bucketNames = endpoint.buckets.map((bucket) => bucket.name);
       if (new Set(bucketNames).size !== bucketNames.length)
         throw new Error("endpoint repeats a rate-limit bucket");
       const charges = endpoint.buckets.flatMap((bucket) => {
-        const definition = plan.buckets[bucket.name];
+        const definition = Object.hasOwn(plan.buckets, bucket.name)
+          ? plan.buckets[bucket.name]
+          : undefined;
         if (definition === undefined)
           throw new Error(`Unknown rate-limit bucket: ${bucket.name}`);
         const cost = bucket.cost ?? 1;
         if (!Number.isSafeInteger(cost) || cost < 1)
           throw new RangeError("rate-limit cost must be positive");
         return definition.limits.map((limit) => ({
-          key: `${planName}\u0000${bucket.name}\u0000${limit.id}\u0000${subject}`,
+          key: [planName, bucket.name, limit.id, subject].join("\u0000"),
           policy: `${planName}.${bucket.name}.${limit.id}`,
           capacity: limit.capacity,
           windowSeconds: limit.windowSeconds,
@@ -151,7 +180,9 @@ export function setup<
       });
       if (charges.length === 0)
         throw new Error("endpoint has no rate-limit buckets");
+      req.signal.throwIfAborted();
       const decision = await options.store.consume(charges);
+      req.signal.throwIfAborted();
       if (!validDecision(decision, charges))
         throw new Error("rate-limit store returned an invalid decision");
       req.context.rateLimiting = Object.freeze({
@@ -160,30 +191,35 @@ export function setup<
         decision,
       });
       const serialized = fields(decision);
-      res.headers.set("RateLimit-Policy", serialized.policy);
-      res.headers.set("RateLimit", serialized.rate);
+      const headers: Record<string, string> = {
+        "RateLimit-Policy": serialized.policy,
+        RateLimit: serialized.rate,
+      };
       if (!decision.allowed) {
-        const retry = Math.max(
-          ...decision.limits
-            .filter((item) => item.violated)
-            .map((item) => item.resetAfterSeconds),
-        );
-        res.headers.set("Retry-After", retry.toString());
-        res.statusCode = 429;
-        await res.json({
-          type: "https://iana.org/assignments/http-problem-types#quota-exceeded",
-          title:
-            "Request cannot be satisfied as assigned quota has been exceeded",
-          "violated-policies": decision.limits
-            .filter((item) => item.violated)
-            .map((item) => item.policy),
-        });
+        const retry = decision.limits.reduce((maximum, item) =>
+          item.violated ? Math.max(maximum, item.resetAfterSeconds) : maximum,
+        0);
+        headers["Retry-After"] = retry.toString();
+        headers["Content-Type"] = "application/problem+json";
+        return {
+          statusCode: 429,
+          headers: { set: headers },
+          body: JSON.stringify({
+            type: QUOTA_PROBLEM,
+            title:
+              "Request cannot be satisfied as assigned quota has been exceeded",
+            "violated-policies": decision.limits
+              .filter((item) => item.violated)
+              .map((item) => item.policy),
+          }),
+        };
       }
+      return { headers: { set: headers } };
     } catch (error) {
-      options.onError?.(error);
+      req.signal.throwIfAborted();
+      report(error);
       if (endpoint.failOpen === true) return;
-      res.statusCode = 503;
-      await res.send("Rate limiter unavailable");
+      return { statusCode: 503, body: "Rate limiter unavailable" };
     }
   }
   app.use(rateLimitingMiddleware);

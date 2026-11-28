@@ -4,6 +4,7 @@ import type {
   FrameworkMeta,
   Request,
   Response,
+  ResponseDescription,
 } from "filamentjs";
 import type {
   AppMeta,
@@ -44,10 +45,6 @@ function matches(value: string, etag: string): boolean {
       (item) =>
         item.trim() === "*" || item.trim().replace(/^W\//, "") === wanted,
     );
-}
-function replayHeaders(res: Response, entry: CacheEntry): void {
-  for (const [name, value] of Object.entries(entry.headers))
-    res.headers.set(name, value);
 }
 function hasHeader(res: Response, name: string): boolean {
   const value = res.headers.get(name);
@@ -94,7 +91,9 @@ export function setup<
     throw new RangeError(
       "cache TTL and body limit must be positive safe integers",
     );
-  async function cacheLookup(req: Request<A, C>, res: Response): Promise<void> {
+  async function cacheLookup(
+    req: Request<A, C>,
+  ): Promise<void | ResponseDescription> {
     const config = req.endpointMeta.cache;
     if (
       config === false ||
@@ -104,9 +103,7 @@ export function setup<
       return;
     const ttl = config.ttlSeconds ?? ttlDefault;
     if (!Number.isSafeInteger(ttl) || ttl < 1) {
-      res.statusCode = 500;
-      await res.send("Cache configuration error");
-      return;
+      return { statusCode: 500, body: "Cache configuration error" };
     }
     if (
       one(req, "authorization") !== undefined ||
@@ -121,9 +118,7 @@ export function setup<
         ? defaultKey(req as Request & { context: ContextMeta })
         : `${defaultKey(req as Request & { context: ContextMeta })}\0partition=${partition}`;
     if (key.length > 4_096 || key.includes("\r") || key.includes("\n")) {
-      res.statusCode = 500;
-      await res.send("Cache key error");
-      return;
+      return { statusCode: 500, body: "Cache key error" };
     }
     req.context.cache = { key, ttlMs: ttl * 1_000, result: "miss" };
     try {
@@ -136,28 +131,23 @@ export function setup<
         return;
       }
       req.context.cache = { key, ttlMs: ttl * 1_000, result: "hit" };
-      replayHeaders(res, entry);
-      res.headers.set(
-        "Age",
-        Math.max(0, Math.floor((now() - entry.storedAt) / 1_000)).toString(),
-      );
-      res.headers.set("X-Cache", "HIT");
-      if (
-        entry.etag &&
-        one(req, "if-none-match") &&
-        matches(one(req, "if-none-match")!, entry.etag)
-      ) {
-        res.statusCode = 304;
-        await res.end();
-      } else {
-        res.statusCode = entry.statusCode;
-        if (req.method === "HEAD") await res.end();
-        else await res.send(entry.body);
-      }
+      const headers = {
+        ...entry.headers,
+        Age: Math.max(
+          0, Math.floor((now() - entry.storedAt) / 1_000),
+        ).toString(),
+        "X-Cache": "HIT",
+      };
+      const notModified = entry.etag && one(req, "if-none-match") &&
+        matches(one(req, "if-none-match")!, entry.etag);
+      return {
+        statusCode: notModified ? 304 : entry.statusCode,
+        headers: { set: headers },
+        ...(notModified || req.method === "HEAD" ? {} : { body: entry.body }),
+      };
     } catch (error) {
       options.onError?.(error);
-      res.statusCode = 503;
-      await res.send("Cache unavailable");
+      return { statusCode: 503, body: "Cache unavailable" };
     }
   }
   async function cacheCapture(

@@ -94,6 +94,9 @@ test("shared endpoint buckets share quota while other buckets stay isolated", as
   const limited = await fetch(`http://127.0.0.1:${port}/cheap-a`);
   assert.equal(limited.status, 429);
   assert.equal(limited.headers.get("retry-after"), "1");
+  assert.equal(limited.headers.get("content-type"), "application/problem+json");
+  const problem = await limited.json() as Record<string, unknown>;
+  assert.deepEqual(problem["violated-policies"], ["basic.groupA.second"]);
   assert.match(
     limited.headers.get("ratelimit-policy") ?? "",
     /basic\.groupA\.second/,
@@ -234,4 +237,162 @@ test("validates plans, costs, bounded capacity, and duplicate setup", async (t) 
     await store.close();
   });
   assert.equal((await fetch(`http://127.0.0.1:${port}/bad-cost`)).status, 503);
+});
+
+test("lazy expiry works beyond the incremental sweep cursor", async () => {
+  let now = 0;
+  const store = createStandaloneStore({ now: () => now, maxEntries: 256 });
+  const charges = Array.from({ length: 256 }, (_, index) => ({
+    key: `subject-${index}`,
+    policy: "api.second",
+    capacity: 1,
+    windowSeconds: 1,
+    cost: 1,
+  }));
+  assert.equal((await store.consume(charges)).allowed, true);
+  now = 1_000;
+  assert.equal((await store.consume(charges)).allowed, true);
+  assert.equal((await store.consume([charges[255]!])).allowed, false);
+  store.close();
+});
+
+test("incremental expiry preserves live quota", async () => {
+  let now = 0;
+  const store = createStandaloneStore({ now: () => now, maxEntries: 256 });
+  const charge = (key: string, windowSeconds = 1) => ({
+    key, policy: "api.limit", capacity: 1, windowSeconds, cost: 1,
+  });
+  const live = charge("live", 60);
+  await store.consume([
+    live,
+    ...Array.from({ length: 255 }, (_, index) => charge(`idle-${index}`)),
+  ]);
+  now = 1_000;
+  for (let index = 0; index < 255; index++) {
+    assert.equal((await store.consume([charge(`new-${index}`)])).allowed, true);
+  }
+  await assert.rejects(store.consume([charge("overflow")]), /capacity/);
+  assert.equal((await store.consume([live])).allowed, false);
+  store.close();
+});
+
+test("invalid standalone batches do not change counters", async () => {
+  const store = createStandaloneStore({ now: () => 0 });
+  const charge = {
+    key: "subject", policy: "api.second", capacity: 1,
+    windowSeconds: 1, cost: 1,
+  };
+  await assert.rejects(store.consume([charge, charge]), /repeats/);
+  await assert.rejects(
+    store.consume([{ ...charge, windowSeconds: Number.MAX_SAFE_INTEGER }]),
+    /safe integer/,
+  );
+  assert.equal((await store.consume([charge])).allowed, true);
+  assert.equal((await store.consume([charge])).allowed, false);
+  store.close();
+});
+
+test("plan setup rejects windows that overflow milliseconds", () => {
+  const store = createStandaloneStore();
+  assert.throws(() => setup(app(), {
+    plans: {
+      basic: {
+        buckets: {
+          api: {
+            limits: [{
+              id: "huge", capacity: 1,
+              windowSeconds: Number.MAX_SAFE_INTEGER,
+            }],
+          },
+        },
+      },
+    },
+    store,
+    resolveSubject: () => "subject",
+  }), /milliseconds/);
+  store.close();
+});
+
+test("a backward clock adjustment cannot reset live quota", async () => {
+  let now = 1_000;
+  const store = createStandaloneStore({ now: () => now });
+  const charge = {
+    key: "subject", policy: "api.second", capacity: 1,
+    windowSeconds: 1, cost: 1,
+  };
+  assert.equal((await store.consume([charge])).allowed, true);
+  now = 0;
+  assert.equal((await store.consume([charge])).allowed, false);
+  now = 2_000;
+  assert.equal((await store.consume([charge])).allowed, true);
+  store.close();
+});
+
+test("identity hook failure stays closed even with failOpen", async (t) => {
+  const server = app();
+  let charges = 0;
+  setup(server, {
+    plans, defaultPlan: "basic",
+    resolveSubject() { throw new Error("identity failed"); },
+    onError() { throw new Error("exporter failed"); },
+    store: {
+      async consume() { charges++; throw new Error("unexpected charge"); },
+      close() {},
+    },
+  });
+  server.get("/identity", {
+    rateLimiting: { buckets: [{ name: "groupA" }], failOpen: true },
+  }, async (_req, res) => { await res.end(); });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/identity`);
+  assert.equal(response.status, 503);
+  assert.equal(charges, 0);
+});
+
+test("setup snapshots plans instead of trusting later mutations", async (t) => {
+  const configured = {
+    basic: { buckets: { groupA: { limits: [
+      { id: "minute", capacity: 2, windowSeconds: 60 },
+    ] } } },
+  };
+  const server = app();
+  setup(server, {
+    plans: configured, defaultPlan: "basic",
+    resolveSubject: () => "subject", store: createStandaloneStore(),
+  });
+  configured.basic.buckets.groupA.limits[0]!.capacity = 0;
+  server.get("/snapshot", {
+    rateLimiting: { buckets: [{ name: "groupA" }] },
+  }, async (_req, res) => { await res.end(); });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  assert.equal((await fetch(`http://127.0.0.1:${port}/snapshot`)).status, 200);
+});
+
+test("cancelled identity resolution does not charge quota", async (t) => {
+  const release = Promise.withResolvers<void>();
+  let charges = 0;
+  const server = createApp<Meta, Context>({
+    application: { maxRequestSize: 1024, requestExecutionTimeout: 20 },
+  }, {});
+  setup(server, {
+    plans, defaultPlan: "basic",
+    async resolveSubject() { await release.promise; return "subject"; },
+    store: {
+      async consume() { charges++; throw new Error("unexpected charge"); },
+      close() {},
+    },
+  });
+  server.get("/cancel", {
+    rateLimiting: { buckets: [{ name: "groupA" }] },
+  }, async (_req, res) => { await res.end(); });
+  const port = await server.listen(0);
+  t.after(async () => { release.resolve(); await server.close(); });
+  const response = await fetch(`http://127.0.0.1:${port}/cancel`);
+  assert.equal(response.status, 503);
+  await response.arrayBuffer();
+  release.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(charges, 0);
 });

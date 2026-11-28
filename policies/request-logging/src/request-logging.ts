@@ -20,16 +20,18 @@ import type {
 const registeredApplications = new WeakSet<object>();
 
 function escapeLogField(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f]/g, (character) => {
-    return `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`;
-  });
+  const controls = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
+  return value.replace(controls, (character) =>
+    `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
 }
 
 export const formatRequestLog: RequestLogFormatter = (record): string => {
   const requestId = escapeLogField(record.requestId);
   const method = escapeLogField(record.method);
   const path = escapeLogField(record.path);
-  return `[${requestId}] ${method} ${path} - ${record.statusCode} ${record.mode} ${record.latencyMs}ms`;
+  return `[${requestId}] ${method} ${path} - ${record.statusCode} ` +
+    `${record.mode} ${record.latencyMs}ms`;
 };
 
 function defaultSink(
@@ -95,6 +97,12 @@ export function setup<
     );
   }
 
+  const maximum = options.maxPendingRecords ?? 1_000;
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new RangeError("maxPendingRecords must be a positive safe integer");
+  let pending = 0;
+  let overflowPending = false;
+  let overflowReported = false;
   const sink: RequestLogSink = options.sink ?? defaultSink;
   const formatter = options.formatter ?? formatRequestLog;
   const now = options.now ?? Date.now;
@@ -110,42 +118,7 @@ export function setup<
     }
   }
 
-  async function requestLoggingFinalizer(
-    req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
-    if (!endpointEnabled(req.endpointMeta)) {
-      await reportSkip("endpoint-disabled");
-      return;
-    }
-
-    const observed = req.context.application?.observed;
-    if (!observed) {
-      await reportSkip("missing-observation");
-      return;
-    }
-    if (!observed.requestInfo) {
-      await reportSkip("missing-request-info");
-      return;
-    }
-    if (!observed.requestInfo.method) {
-      await reportSkip("missing-method");
-      return;
-    }
-    if (!observed.requestInfo.path) {
-      await reportSkip("missing-path");
-      return;
-    }
-
-    const record = Object.freeze<RequestLogRecord>({
-      requestId: observed.requestId,
-      method: observed.requestInfo.method,
-      path: observed.requestInfo.path,
-      statusCode: res.statusCode,
-      mode: res.streaming ? "streaming" : "buffered",
-      latencyMs: calculateLatency(now, observed.startTime),
-    });
-
+  async function deliver(record: Readonly<RequestLogRecord>): Promise<void> {
     let line: string;
     try {
       line = formatter(record);
@@ -159,6 +132,87 @@ export function setup<
     } catch (error) {
       await safelyReportFailure(onError, error, "sink");
     }
+  }
+
+  function schedule(work: () => Promise<void>): void {
+    if (pending >= maximum) {
+      if (!overflowPending && !overflowReported) {
+        overflowPending = true;
+        overflowReported = true;
+        setImmediate(() => {
+          const diagnostic = onSkip
+            ? reportSkip("delivery-capacity")
+            : Promise.resolve().then(() => {
+              console.error("Request log delivery capacity exceeded");
+            });
+          void diagnostic.catch(defaultErrorReporter).finally(() => {
+            overflowPending = false;
+          });
+        });
+      }
+      return;
+    }
+    pending++;
+    setImmediate(() => {
+      void work().catch(defaultErrorReporter).finally(() => {
+        pending--;
+        overflowReported = false;
+      });
+    });
+  }
+
+  function scheduleDelivery(record: Readonly<RequestLogRecord>): void {
+    schedule(() => deliver(record));
+  }
+
+  function scheduleSkip(reason: RequestLoggingSkipReason): void {
+    if (onSkip) schedule(() => reportSkip(reason));
+  }
+
+  function requestLoggingFinalizer(
+    req: Request<A, C>,
+    res: Response,
+  ): void {
+    if (!endpointEnabled(req.endpointMeta)) {
+      scheduleSkip("endpoint-disabled");
+      return;
+    }
+
+    const observed = req.context.application?.observed;
+    if (!observed) {
+      scheduleSkip("missing-observation");
+      return;
+    }
+    if (!observed.requestInfo) {
+      scheduleSkip("missing-request-info");
+      return;
+    }
+    if (!observed.requestInfo.method) {
+      scheduleSkip("missing-method");
+      return;
+    }
+    if (!observed.requestInfo.path) {
+      scheduleSkip("missing-path");
+      return;
+    }
+
+    let latencyMs: number;
+    try {
+      latencyMs = calculateLatency(now, observed.startTime);
+    } catch (error) {
+      schedule(() => safelyReportFailure(onError, error, "diagnostic"));
+      return;
+    }
+    const record = Object.freeze<RequestLogRecord>({
+      requestId: observed.requestId,
+      method: observed.requestInfo.method,
+      path: observed.requestInfo.path,
+      statusCode: res.statusCode,
+      mode: res.streaming ? "streaming" : "buffered",
+      latencyMs,
+    });
+
+    scheduleDelivery(record);
   }
 
   app.onFinalize(requestLoggingFinalizer);

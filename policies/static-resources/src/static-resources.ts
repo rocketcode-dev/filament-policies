@@ -14,12 +14,13 @@ import type {
 } from "./types.js";
 
 const installed = new WeakSet<object>();
+const preparing = new WeakSet<object>();
 
 function mountPath(value: string): string {
   if (
     !value.startsWith("/") ||
     value.includes("\\") ||
-    value.includes("\0") ||
+    /[\x00-\x20\x7F?#]/.test(value) ||
     value.includes(":")
   ) {
     throw new TypeError("mount path must be an absolute literal URL path");
@@ -63,20 +64,30 @@ function header(req: Request, name: string): string | undefined {
   return Array.isArray(value) ? value.join(",") : (value ?? undefined);
 }
 
-function etagMatches(value: string, etag: string): boolean {
-  const wanted = etag.replace(/^W\//, "");
-  return value.split(",").some((part) => {
-    const candidate = part.trim();
-    return candidate === "*" || candidate.replace(/^W\//, "") === wanted;
-  });
+function etagMatches(value: string, etag?: string): boolean {
+  if (value.trim() === "*") return true;
+  const token = /(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"/y;
+  const wanted = etag?.replace(/^W\//, "");
+  let matched = false;
+  let position = 0;
+  while (position < value.length) {
+    while (value[position] === " " || value[position] === "\t") position++;
+    token.lastIndex = position;
+    const item = token.exec(value);
+    if (!item) return false;
+    matched ||= item[0].replace(/^W\//, "") === wanted;
+    position = token.lastIndex;
+    while (value[position] === " " || value[position] === "\t") position++;
+    if (position === value.length) return matched;
+    if (value[position++] !== "," || position === value.length) return false;
+  }
+  return false;
 }
 
 function notModified(req: Request, metadata: ResourceMetadata): boolean {
   const ifNoneMatch = header(req, "if-none-match");
   if (ifNoneMatch !== undefined)
-    return (
-      metadata.etag !== undefined && etagMatches(ifNoneMatch, metadata.etag)
-    );
+    return etagMatches(ifNoneMatch, metadata.etag);
   const ims = header(req, "if-modified-since");
   if (ims === undefined || metadata.lastModified === undefined) return false;
   const timestamp = Date.parse(ims);
@@ -183,7 +194,7 @@ async function respond(
   setHeaders(res, metadata, mount.cacheControl);
   if (notModified(req, metadata)) {
     res.statusCode = 304;
-    res.headers.set("Content-Length", "0");
+    res.headers.remove("Content-Length");
     await res.end();
     return;
   }
@@ -197,7 +208,7 @@ async function respond(
     if (!Buffer.isBuffer(body) || body.byteLength > limit)
       throw new Error("Resource body is invalid or exceeds maxBytes");
     if (body.byteLength !== metadata.byteLength)
-      res.headers.set("Content-Length", body.byteLength.toString());
+      throw new Error("Resource body does not match metadata");
     await res.send(body);
   } catch (cause) {
     const error =
@@ -213,20 +224,23 @@ async function respond(
   }
 }
 
-export async function setup<A extends FrameworkMeta, C extends ContextMeta>(
+async function install<A extends FrameworkMeta, C extends ContextMeta>(
   app: Application<A, C>,
   options: SetupOptions<A>,
 ): Promise<SetupResult> {
-  if (installed.has(app))
-    throw new Error(
-      "static-resources is already installed on this application",
-    );
   if (options.mounts.length === 0)
     throw new TypeError("at least one mount is required");
   const now = options.now ?? Date.now;
-  const onError =
-    options.onError ??
-    ((error: Error) => console.error("[filamentjs:static-resources]", error));
+  const onError: NonNullable<SetupOptions["onError"]> = (error, resource) => {
+    const fallback = () => console.error("Static resource operation failed");
+    try {
+      if (options.onError) {
+        Promise.resolve(options.onError(error, resource)).catch(fallback);
+      } else fallback();
+    } catch {
+      fallback();
+    }
+  };
   const registrations: Array<{
     method: "GET" | "HEAD";
     path: string;
@@ -250,7 +264,8 @@ export async function setup<A extends FrameworkMeta, C extends ContextMeta>(
     const manifest = await mount.store.list();
     for (const item of manifest) {
       validateMetadata(item, item.key, maximum);
-      const path = `${base}/${resourcePath(item.key, mount.allowDotfiles ?? false)}`;
+      const suffix = resourcePath(item.key, mount.allowDotfiles ?? false);
+      const path = `${base}/${suffix}`;
       if (paths.has(path)) throw new Error(`Static route collision: ${path}`);
       paths.add(path);
       const state = { current: { ...item }, checkedAt: now() };
@@ -258,7 +273,9 @@ export async function setup<A extends FrameworkMeta, C extends ContextMeta>(
         req: Request<A, C>,
         res: Response,
       ): Promise<void> {
-        await respond(req, res, mount, item.key, state, refreshMs, now, onError);
+        await respond(
+          req, res, mount, item.key, state, refreshMs, now, onError,
+        );
       };
       registrations.push({
         method: "GET",
@@ -285,4 +302,19 @@ export async function setup<A extends FrameworkMeta, C extends ContextMeta>(
     );
   }
   return Object.freeze({ routes: Object.freeze([...paths]) });
+}
+
+export async function setup<A extends FrameworkMeta, C extends ContextMeta>(
+  app: Application<A, C>, options: SetupOptions<A>,
+): Promise<SetupResult> {
+  if (installed.has(app) || preparing.has(app))
+    throw new Error(
+      "static-resources is already installed on this application",
+    );
+  preparing.add(app);
+  try {
+    return await install(app, options);
+  } finally {
+    preparing.delete(app);
+  }
 }

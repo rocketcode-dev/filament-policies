@@ -4,6 +4,9 @@ A bounded, local cache of final FilamentJS response representation bytes.
 Caching is opt-in per endpoint; GET populates entries and GET/HEAD can
 terminally replay the same safe representation.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Final-byte storage that preserves negotiated JSON/YAML representations.
@@ -43,7 +46,7 @@ app.get("/catalog", { cache: { ttlSeconds: 30 } }, async (_req, res) =>
 // On shutdown: await app.close(); await store.close();
 ```
 
-Requires Node 24+ and the exact supported peer `filamentjs@0.6.0`.
+Requires Node 24+ and the exact supported peer `filamentjs@0.7.0`.
 
 ## How it works and options
 
@@ -86,6 +89,13 @@ Backend lookup failure stops with 503, while population failure is reported and
 does not replace a successful origin response. Set up output-format first.
 Authentication/cookie-bearing requests bypass unless an application designs a
 separate safe policy rather than weakening this package's default.
+
+## Request body and registration order
+
+Does not consume the request body. Lookup uses the method, path, query, and
+headers; capture reads the response body. A custom `key(req)` hook can consume
+the request body, so keep it body-independent if lookup must run before body
+validation.
 
 ## Development and demo
 

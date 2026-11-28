@@ -45,10 +45,10 @@ An injected client is connected by `open()` when necessary but is never closed
 by this package. A package-created client is closed by `close()`. Treat Redis
 URLs as secrets: they may contain credentials and this package never logs them.
 
-The connection emits errors to `onError`. Its default exporter is
-`console.error`; production applications should provide a structured exporter
-that redacts deployment details. `ping()` fails closed on any reply other than
-`PONG`.
+The connection emits errors to onError. Its default exporter prints a generic
+summary without the raw exception; exporter failures are contained. ping()
+fails closed on any reply other than PONG. health().lastError is an unredacted
+diagnostic for trusted consumers and must not be exposed publicly.
 
 ### Public API
 
@@ -74,9 +74,51 @@ accounting state.
 
 The default demo only connects when `REDIS_URL` is explicitly set and never
 creates, flushes, or deletes a service. The conditional real-server suite uses
-the same variable. The full suite passes against Redis 6.2.23, including
-contention, one-use consumption, and expiry. Reconnect, ambiguous-failure, and
-cluster-deployment tests remain required before distributed-production claims.
+the same variable. The suite is tested against Redis 6.2.23. The connection and rate-limit adapter
+are beta for a single primary, including contention, dropped replies,
+timeouts, reopening on later calls, expiry and multi-connection accounting.
+Real application use is still needed to validate the interfaces; they may
+change before a stable release. Cluster/Sentinel operation remains experimental; matching hash tags alone do
+not establish support. OAuth and idempotency adapters remain alpha.
+
+### Beta connection and rate-limit scope
+
+connectTimeoutMs and commandTimeoutMs default to 5,000 milliseconds each;
+maxPendingCommands defaults to 1,000. Positive timer-safe integer overrides are
+accepted. Owned clients disable offline queuing and background reconnection.
+A subsequent call may reopen a failed connection, but EVAL itself is never
+retried. The client queue is count-bounded with a minimum of 16 slots for
+handshake commands; the wrapper enforces the configured pending-operation cap.
+
+Rate-limit EVAL and PING waits are bounded. Timeouts do not prove that a script
+was never executed. Timed-out injected work retains its admission slot until
+it actually settles; its transport and retry configuration remain the owner's
+responsibility. Direct use of connection.client and the alpha adapters bypasses
+these wrapper operation budgets.
+
+close() rejects pending wrapper waits, prevents reopening, and destroys owned
+transports immediately without waiting for QUIT. Repeated calls share the same
+closing promise. Close the Filament app before the shared Redis connection.
+Injected clients are never destroyed or quit by this package.
+
+The rate-limit adapter defaults to at most 4,096 charges per batch; maxCharges
+can override this with a positive safe integer. Malformed counter state or
+incoherent script replies reject without admitting the request. Configure a
+non-evicting, capacity-monitored primary for strict quotas. Loss of Redis state
+can reset quotas; there is no cross-failover durability guarantee.
+
+### Rate-limit expiry
+
+The rate-limit adapter reads only the counters named in the request, resets
+stale windows lazily using Redis time, and sets their absolute TTL on an
+accepted batch. Redis owns physical expiry. There is no Node counter map,
+sweep, polling loop or cleanup timer. The script's work scales with batch
+size; large batches still share Redis execution capacity with other commands.
+
+Repeated counter keys and unsafe millisecond windows are rejected before
+connection opening or EVAL. The existing public store interface, key format
+and stored count/reset fields are unchanged. See the owning policy's
+[Redis setup example](../policies/rate-limiting/README.md#expiry-and-large-counter-populations).
 
 ## Development and demo
 

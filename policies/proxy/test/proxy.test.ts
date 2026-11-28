@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
-import { createApp, type FrameworkMeta } from "filamentjs";
+import { createApp, HttpError, type FrameworkMeta } from "filamentjs";
 import { setup } from "../proxy.js";
 
 async function listen(server: Server): Promise<number> {
@@ -275,4 +275,66 @@ test("rejects open-proxy inputs, forbidden headers, collisions, and duplicate se
       }),
     /already installed/,
   );
+});
+
+
+test("preserves upload errors without policy side effects", async (t) => {
+  let calls = 0;
+  const server = app();
+  server.onRequestBodyEnd(() => {
+    throw new HttpError(422, "Rejected upload");
+  });
+  setup(server, {
+    upstreams: { fixed: { origin: "https://example.invalid" } },
+    routes: [{ method: "POST", path: "/reject", upstream: "fixed" }],
+    fetch: async () => {
+      calls++;
+      return new Response("unexpected");
+    },
+    onError: () => { calls++; },
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/reject`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization:
+        `Basic ${Buffer.from("client:secret").toString("base64")}`,
+      "Idempotency-Key": "rejected",
+    },
+    body: "grant_type=authorization_code&client_id=client",
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { error: "Rejected upload" });
+  assert.equal(calls, 0);
+});
+
+test("streaming uploads are rejected before an upstream call", async (t) => {
+  let calls = 0;
+  const upstream = createServer((_request, response) => {
+    calls++;
+    response.end("unexpected");
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => close(upstream));
+  const server = app();
+  setup(server, {
+    upstreams: { target: { origin: `http://127.0.0.1:${upstreamPort}` } },
+    routes: [{
+      method: "POST",
+      path: "/stream",
+      upstream: "target",
+      upstreamPath: "/",
+      metadata: { application: { maxRequestSize: "1MiB", requestBodyMode: "streaming" } },
+    }],
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/stream`, {
+    method: "POST",
+    body: "not retained",
+  });
+  assert.equal(response.status, 500);
+  assert.equal(calls, 0);
 });

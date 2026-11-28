@@ -24,12 +24,14 @@ export type RequestLogFormatter = (
   record: Readonly<RequestLogRecord>,
 ) => string;
 
+/** Delivery runs independently; request completion does not await it. */
 export type RequestLogSink = (
   record: Readonly<RequestLogRecord>,
   formattedLine: string,
 ) => void | Promise<void>;
 
 export type RequestLoggingSkipReason =
+  | "delivery-capacity"
   | "endpoint-disabled"
   | "missing-observation"
   | "missing-request-info"
@@ -39,6 +41,8 @@ export type RequestLoggingSkipReason =
 export type RequestLogFailureStage = "diagnostic" | "formatter" | "sink";
 
 export interface SetupOptions {
+  /** Pending log/diagnostic jobs; overflow is dropped without blocking. */
+  maxPendingRecords?: number;
   sink?: RequestLogSink;
   formatter?: RequestLogFormatter;
   now?: () => number;

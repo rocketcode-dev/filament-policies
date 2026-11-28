@@ -4,6 +4,9 @@ A strict reverse proxy for explicitly registered FilamentJS routes and trusted,
 named HTTP upstreams. It is not an open forward proxy: clients cannot choose an
 origin, host, protocol, or arbitrary path.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Fixed named HTTP(S) upstreams and exact Filament route mappings.
@@ -43,7 +46,7 @@ setup(app, {
 });
 ```
 
-Requires Node 24+ and the exact supported peer `filamentjs@0.6.0`.
+Requires Node 24+ and the exact supported peer `filamentjs@0.7.0`.
 
 ## How it works and options
 
@@ -75,11 +78,20 @@ additional Filament lifecycle support and are not claimed by this release.
 | `Upstream` | Fixed HTTP(S) origin, optional base path, and trusted added headers. |
 | `ProxyRoute` | Method/path mapping, templates, query/header policy, timeout, size, retries, and metadata. |
 
-Proxy handlers own the response and therefore stop later routes/transformers.
+Proxy routes use Filament's route response API; buffered transformers still run.
+Request uploads must remain buffered; streaming uploads fail before contacting
+the upstream.
 Authentication/authorization should run before a sensitive proxy route; rate
 limiting may run before or after authentication depending on whether the key is
 safe. A 502 denotes an upstream/protocol failure and 504 a timeout. No response
 bytes are committed before the bounded upstream response succeeds.
+
+## Request body and registration order
+
+Consumes the buffered request body in the proxy route handler before making
+an upstream request. Streaming request bodies are unsupported. Register
+authentication, authorisation, and rate limiting before any body-consuming
+middleware that precedes the proxy handler.
 
 ## Development and demo
 

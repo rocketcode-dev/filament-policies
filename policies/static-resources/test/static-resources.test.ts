@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  appendFile, mkdtemp, mkdir, open, rename, rm, symlink, writeFile,
+  type FileHandle,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -35,6 +38,7 @@ class MemoryStore implements ResourceStore {
         lastModified: modified,
         contentType: "text/plain; charset=utf-8",
         etag,
+        version: etag,
       },
     });
   }
@@ -48,10 +52,12 @@ class MemoryStore implements ResourceStore {
     const value = this.resources.get(key)?.metadata;
     return value === undefined ? undefined : { ...value };
   }
-  async read(key: string): Promise<Buffer> {
+  async read(key: string, expected: ResourceMetadata): Promise<Buffer> {
     this.bodyReads++;
     const value = this.resources.get(key);
     if (value === undefined) throw new Error("missing");
+    if (value.metadata.version !== expected.version)
+      throw new Error("version changed");
     return Buffer.from(value.body);
   }
 }
@@ -146,10 +152,9 @@ test("refresh throttles metadata and detects changed content", async (t) => {
   assert.equal(store.metadataReads, 0);
   store.set("value.txt", "two", new Date("2026-01-01T00:00:01Z"), '"v2"');
   time += 9_000;
-  assert.equal(
-    await (await fetch(`http://127.0.0.1:${port}/data/value.txt`)).text(),
-    "two",
-  );
+  const stale = await fetch(`http://127.0.0.1:${port}/data/value.txt`);
+  assert.equal(stale.status, 503);
+  assert.equal(stale.headers.get("etag"), null);
   assert.equal(store.metadataReads, 0);
   time += 1_000;
   assert.equal(
@@ -282,4 +287,104 @@ test("filesystem store enumerates nested files and denies dotfiles and symlink e
 
   const following = createFileSystemStore({ root, followSymlinks: true });
   await assert.rejects(following.metadata("escape.txt"), /outside/);
+});
+
+test("filesystem reads stop at the byte limit when a file grows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "filament-bounded-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "asset");
+  await writeFile(file, "safe");
+  const store = createFileSystemStore({ root, maxBytes: 4 });
+  const expected = (await store.metadata("asset"))!;
+  const probe = await open(file, "r");
+  const prototype = Object.getPrototypeOf(probe);
+  const original = prototype.read;
+  await probe.close();
+  let bytes = 0;
+  let grew = false;
+  t.mock.method(prototype, "read", async function (
+    this: FileHandle, buffer: Buffer,
+  ) {
+    if (!grew) {
+      grew = true;
+      await appendFile(file, "x".repeat(100_000));
+    }
+    const result = await original.call(this, buffer);
+    bytes += result.bytesRead;
+    return result;
+  });
+  await assert.rejects(store.read("asset", expected), /maxBytes/);
+  assert.equal(bytes, 5);
+});
+
+test("filesystem reads reject replaced versions and ancestor links", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "filament-version-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "real"));
+  await writeFile(join(root, "real", "asset"), "old");
+  const store = createFileSystemStore({ root });
+  const expected = (await store.metadata("real/asset"))!;
+  await writeFile(join(root, "replacement"), "new");
+  await rename(join(root, "replacement"), join(root, "real", "asset"));
+  await assert.rejects(store.read("real/asset", expected), /version changed/);
+  const refreshed = (await store.metadata("real/asset"))!;
+  assert.notEqual(refreshed.etag, expected.etag);
+  assert.equal((await store.read("real/asset", refreshed)).toString(), "new");
+  await symlink(join(root, "real"), join(root, "alias"));
+  await assert.rejects(store.metadata("alias/asset"), /links are disabled/);
+  const following = createFileSystemStore({ root, followSymlinks: true });
+  assert.ok(await following.metadata("alias/asset"));
+  await assert.rejects(store.metadata(".hidden/asset"), /Unsafe/);
+});
+
+test("conditional tags support commas and wildcard without an ETag", async (t) => {
+  const store = new MemoryStore();
+  store.set("tagged", "value", undefined, '"tag,with,commas"');
+  store.set("plain", "plain");
+  delete (store.resources.get("plain")!.metadata as { etag?: string }).etag;
+  const server = app();
+  await setup(server, { mounts: [{ path: "/", store }] });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  for (const [path, condition] of [
+    ["tagged", '"other", W/"tag,with,commas"'], ["plain", "*"],
+  ]) {
+    const response = await fetch(`http://127.0.0.1:${port}/${path}`, {
+      headers: { "If-None-Match": condition! },
+    });
+    assert.equal(response.status, 304);
+    assert.equal(response.headers.get("content-length"), null);
+    assert.equal(await response.text(), "");
+  }
+});
+
+test("setup reserves an application while its manifest is loading", async () => {
+  const server = app();
+  const manifest = Promise.withResolvers<readonly ResourceMetadata[]>();
+  const store = new MemoryStore();
+  store.list = () => manifest.promise;
+  const loading = setup(server, { mounts: [{ path: "/", store }] });
+  await assert.rejects(
+    setup(server, { mounts: [{ path: "/", store }] }), /already installed/,
+  );
+  manifest.resolve([]);
+  await loading;
+  assert.throws(() => parseRefreshInterval(Number.MAX_SAFE_INTEGER), /large/);
+});
+
+test("invalid bodies and throwing diagnostics retain generic failures", async (t) => {
+  const store = new MemoryStore();
+  store.set("asset", "data");
+  store.read = async () => Buffer.from("bad");
+  const server = app();
+  await setup(server, {
+    mounts: [{ path: "/", store }],
+    onError() { throw new Error("private exporter failure"); },
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/asset`);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("etag"), null);
+  assert.equal(await response.text(), "Static resource unavailable");
 });

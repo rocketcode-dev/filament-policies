@@ -4,6 +4,9 @@ An end-to-end OAuth authorization-code server policy for FilamentJS: validated
 authorization requests, application-owned login/consent, mandatory S256 PKCE,
 one-use codes, opaque tokens, and Bearer identity for protected routes.
 
+**Status: IN DEVELOPMENT**
+_May have gaps in the functionality or security issues that have not yet been addressed._
+
 ## Key features
 
 - Public and confidential authorization-code flows with mandatory S256 PKCE.
@@ -75,7 +78,7 @@ app.get(
 // On shutdown: await app.close(); await store.close();
 ```
 
-Requires Node 24+, `filamentjs@0.6.0`, and
+Requires Node 24+, `filamentjs@0.7.0`, and
 `@filamentjs/foundation@0.1.0`. Install
 `@filamentjs/oauth-client-authentication@0.1.0` too for confidential clients.
 
@@ -168,8 +171,21 @@ Authorization endpoints are exact paths under `/oauth` by default. Protocol
 errors use local JSON or validated redirect responses; all protocol responses
 are `no-store`. Storage and hook failures fail closed. Install client
 authentication before this policy when confidential token exchange is enabled.
+Token endpoint uploads must remain buffered; streaming uploads are rejected.
+
 The policy uses middleware/routes and does not transform arbitrary application
 responses.
+
+## Request body and registration order
+
+Protected-resource bearer authentication does not consume the request body.
+The token endpoint consumes the buffered body to parse the token request;
+authorisation and continuation routes do not read it themselves. Application
+hooks may consume it.
+
+Register this policy's authentication middleware before the first middleware
+that consumes the request body. Keep authentication hooks body-independent
+where possible so access checks retain priority over body validation.
 
 ## Development and demo
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   createApp,
+  HttpError,
   type ContextMeta as BaseContext,
   type FrameworkMeta,
 } from "filamentjs";
@@ -289,4 +290,99 @@ test("malformed backend replay fails closed before unsafe response data", async 
   assert.equal(response.status, 503);
   assert.equal(response.headers.get("set-cookie"), null);
   assert.equal(calls, 0);
+});
+
+
+test("preserves upload errors without policy side effects", async (t) => {
+  let calls = 0;
+  const server = app();
+  server.onRequestBodyEnd(() => {
+    throw new HttpError(422, "Rejected upload");
+  });
+  const store = createStandaloneStore();
+  t.after(() => store.close());
+  setup(server, {
+    store: {
+      ...store,
+      acquire: async (...args) => {
+        calls++;
+        return store.acquire(...args);
+      },
+    },
+    resolveScope: () => "tenant:user",
+  });
+  server.post("/reject", { idempotency: {} }, async (_req, res) => {
+    calls++;
+    await res.end();
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/reject`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization:
+        `Basic ${Buffer.from("client:secret").toString("base64")}`,
+      "Idempotency-Key": "rejected",
+    },
+    body: "grant_type=authorization_code&client_id=client",
+  });
+  assert.equal(response.status, 422);
+  assert.deepEqual(await response.json(), { error: "Rejected upload" });
+  assert.equal(calls, 0);
+});
+
+test("streaming uploads cannot acquire an idempotency lease", async (t) => {
+  const server = app();
+  let calls = 0;
+  const store = createStandaloneStore();
+  t.after(() => store.close());
+  setup(server, {
+    resolveScope: () => "user",
+    store: {
+      ...store,
+      acquire: async (...args) => {
+        calls++;
+        return store.acquire(...args);
+      },
+    },
+  });
+  server.post("/stream", {
+    application: { maxRequestSize: "1MiB", requestBodyMode: "streaming" },
+    idempotency: {},
+  }, async (_req, res) => {
+    calls++;
+    await res.end();
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const response = await fetch(`http://127.0.0.1:${port}/stream`, {
+    method: "POST",
+    headers: { "Idempotency-Key": "stream" },
+    body: "not retained",
+  });
+  assert.equal(response.status, 500);
+  assert.equal(calls, 0);
+});
+
+test("unsupported streaming responses leave the lease pending", async (t) => {
+  const server = app();
+  const store = createStandaloneStore();
+  t.after(() => store.close());
+  let calls = 0;
+  setup(server, { store, resolveScope: () => "user" });
+  server.post("/stream", { idempotency: {} }, async (_req, res) => {
+    calls++;
+    res.streaming = true;
+    await res.send("streamed");
+  });
+  const port = await server.listen(0);
+  t.after(() => server.close());
+  const request = () => fetch(`http://127.0.0.1:${port}/stream`, {
+    method: "POST",
+    headers: { "Idempotency-Key": "stream" },
+  });
+  assert.equal(await (await request()).text(), "streamed");
+  assert.equal((await request()).status, 409);
+  assert.equal(calls, 1);
 });

@@ -40,7 +40,7 @@ export interface ContextMeta {
     readonly fingerprint: string;
     readonly token: string;
     readonly ttlMs: number;
-    captured: Buffer[];
+    captured?: Buffer[];
     completed: boolean;
   };
 }

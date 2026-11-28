@@ -3,9 +3,9 @@ filament:
   package: filamentjs
   source: ../filament
   supported:
-    - version: 0.6.0
-      peerRange: "0.6.0"
-      referenceCommit: b463bb58682d76d4ac0a06976915341a1eb2ff3e
+    - version: 0.7.0
+      peerRange: "0.7.0"
+      referenceCommit: 58a54705965b7a652a547aecafe03503ae6ccc4d
       test: true
 node:
   supported: [24]

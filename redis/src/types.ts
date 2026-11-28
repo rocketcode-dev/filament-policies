@@ -15,11 +15,17 @@ export interface RedisClient {
 export type RedisErrorHandler = (error: Error) => void;
 
 export interface RedisConnectionOptions {
-  /** A node-redis URL. Never include it in logs because it may contain secrets. */
+  /** A node-redis URL; never log it because it may contain secrets. */
   readonly url?: string;
-  /** An application-owned compatible client. It will never be closed for you. */
+  /** Application-owned compatible client; never closed by this package. */
   readonly client?: RedisClient;
   readonly onError?: RedisErrorHandler;
+  /** Wrapper command budget in milliseconds; defaults to 5,000. */
+  readonly commandTimeoutMs?: number;
+  /** Total opening budget in milliseconds; defaults to 5,000. */
+  readonly connectTimeoutMs?: number;
+  /** Wrapper operation count limit, including opening; defaults to 1,000. */
+  readonly maxPendingCommands?: number;
 }
 
 export interface RedisConnectionHealth {
@@ -27,5 +33,6 @@ export interface RedisConnectionHealth {
   readonly open: boolean;
   readonly ready: boolean;
   readonly closed: boolean;
+  /** Unredacted diagnostic for trusted consumers; do not expose publicly. */
   readonly lastError?: Error;
 }

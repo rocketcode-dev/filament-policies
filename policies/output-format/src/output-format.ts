@@ -4,6 +4,7 @@ import type {
   FrameworkMeta,
   Request,
   Response,
+  ResponseDescription,
 } from "filamentjs";
 import { stringify } from "yaml";
 import type {
@@ -189,8 +190,7 @@ export function setup<
     throw new TypeError("default must be allowed");
   async function outputFormatNegotiation(
     req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
+  ): Promise<void | ResponseDescription> {
     const config = endpoint(req.endpointMeta.outputFormat, defaults);
     if (config === false) return;
     validateFormats(config.allowed);
@@ -202,16 +202,12 @@ export function setup<
       config.default,
     );
     if (format === undefined) {
-      res.statusCode = 406;
-      await res.send("Not Acceptable");
-      return;
+      return { statusCode: 406, body: "Not Acceptable" };
     }
     let callback: string | undefined;
     if (format === "jsonp") {
       if (req.method !== "GET") {
-        res.statusCode = 406;
-        await res.send("Not Acceptable");
-        return;
+        return { statusCode: 406, body: "Not Acceptable" };
       }
       const raw = req.query[config.jsonpCallbackQuery];
       callback = Array.isArray(raw) ? undefined : raw;
@@ -222,9 +218,7 @@ export function setup<
           callback,
         )
       ) {
-        res.statusCode = 400;
-        await res.send("Invalid JSONP callback");
-        return;
+        return { statusCode: 400, body: "Invalid JSONP callback" };
       }
     }
     req.context.outputFormat = Object.freeze({

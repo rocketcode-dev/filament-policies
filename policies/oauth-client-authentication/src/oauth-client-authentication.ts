@@ -3,7 +3,7 @@ import type {
   ContextMeta as BaseContext,
   FrameworkMeta,
   Request,
-  Response,
+  ResponseDescription,
 } from "filamentjs";
 import type { AppMeta, ContextMeta, SetupOptions } from "./types.js";
 const installed = new WeakSet<object>();
@@ -38,24 +38,34 @@ function parseBasic(
     throw new Error("Malformed OAuth Basic credentials");
   return { clientId, secret };
 }
-function hasBodyCredentials(req: Request): boolean {
-  if (!req.body) return false;
+async function hasBodyCredentials(req: Request): Promise<boolean> {
   const type = req.headers.get("content-type");
   if (
     typeof type !== "string" ||
     !type.toLowerCase().startsWith("application/x-www-form-urlencoded")
   )
     return false;
-  const params = new URLSearchParams(req.body.toString("utf8"));
+  const body = await req.body;
+  req.signal.throwIfAborted();
+  if (body === undefined)
+    throw new Error("OAuth client authentication requires a buffered body");
+  const params = new URLSearchParams(body.toString("utf8"));
   return params.has("client_secret");
 }
-async function invalid(res: Response, realm: string): Promise<void> {
-  res.statusCode = 401;
-  res.headers.set("WWW-Authenticate", `Basic realm=\"${realm}\"`);
-  res.headers.set("Cache-Control", "no-store");
-  res.headers.set("Pragma", "no-cache");
-  await res.json({ error: "invalid_client" });
+function invalid(realm: string): ResponseDescription {
+  return {
+    statusCode: 401,
+    headers: {
+      set: {
+        "WWW-Authenticate": `Basic realm="${realm}"`,
+        "Cache-Control": "no-store",
+        Pragma: "no-cache",
+      },
+    },
+    json: { error: "invalid_client" },
+  };
 }
+
 export function setup<
   A extends FrameworkMeta & AppMeta,
   C extends BaseContext & ContextMeta,
@@ -74,8 +84,7 @@ export function setup<
     throw new TypeError("realm is invalid");
   async function oauthClientAuthentication(
     req: Request<A, C>,
-    res: Response,
-  ): Promise<void> {
+  ): Promise<void | ResponseDescription> {
     const config = req.endpointMeta.oauthClientAuthentication;
     if (config === false || config === undefined) return;
     try {
@@ -83,8 +92,7 @@ export function setup<
         !options.allowInsecureDevelopment &&
         !(await options.assertSecureTransport!(req))
       ) {
-        await invalid(res, realm);
-        return;
+        return invalid(realm);
       }
       const authorization = req.headers.get("authorization");
       const value = Array.isArray(authorization)
@@ -93,22 +101,22 @@ export function setup<
           : undefined
         : (authorization ?? undefined);
       if (value === undefined) {
-        if (config.required !== false) await invalid(res, realm);
+        if (config.required !== false) return invalid(realm);
         return;
       }
-      if (value.includes(",") || hasBodyCredentials(req)) {
-        await invalid(res, realm);
-        return;
+      if (value.includes(",") || (await hasBodyCredentials(req))) {
+        return invalid(realm);
       }
+      req.signal.throwIfAborted();
       const credentials = parseBasic(value, maximum);
       const clientIdentity = await options.authenticate(
         credentials.clientId,
         credentials.secret,
         req,
       );
+      req.signal.throwIfAborted();
       if (!clientIdentity || clientIdentity.clientId !== credentials.clientId) {
-        await invalid(res, realm);
-        return;
+        return invalid(realm);
       }
       req.context.oauth ??= {};
       req.context.oauth.client = Object.freeze({
@@ -121,8 +129,9 @@ export function setup<
           : { claims: Object.freeze({ ...clientIdentity.claims }) }),
       });
     } catch (error) {
+      req.signal.throwIfAborted();
       options.onError?.(error);
-      await invalid(res, realm);
+      return invalid(realm);
     }
   }
   app.use(oauthClientAuthentication);

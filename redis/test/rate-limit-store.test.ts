@@ -10,6 +10,7 @@ class EvalClient implements RedisClient {
   isReady = true;
   keys: readonly string[] = [];
   args: readonly string[] = [];
+  calls = 0;
   reply: unknown = [1, 9, 1, 0, 4, 60, 0];
   async connect() {}
   async ping() {
@@ -23,6 +24,7 @@ class EvalClient implements RedisClient {
     _script: string,
     options: { keys: string[]; arguments: string[] },
   ): Promise<unknown> {
+    this.calls++;
     this.keys = options.keys;
     this.args = options.arguments;
     return this.reply;
@@ -76,4 +78,46 @@ test("rejects cross-subject batches and malformed replies", async () => {
     ]),
     /Invalid/,
   );
+});
+
+test("rejects repeated counters and unsafe windows locally", async () => {
+  const client = new EvalClient();
+  const store = createRedisRateLimitStore(createRedisConnection({ client }));
+  const charge = {
+    key: "basic\0bucket\0second\0subject",
+    policy: "basic.bucket.second",
+    capacity: 10,
+    windowSeconds: 1,
+    cost: 1,
+  };
+  await assert.rejects(store.consume([charge, charge]), /repeats/);
+  await assert.rejects(
+    store.consume([{ ...charge, windowSeconds: Number.MAX_SAFE_INTEGER }]),
+    /safe integers/,
+  );
+  assert.equal(client.calls, 0);
+});
+
+test("rejects incoherent or loosely typed rate-limit replies", async () => {
+  const client = new EvalClient();
+  const store = createRedisRateLimitStore(createRedisConnection({ client }));
+  const charge = {
+    key: "basic\0api\0subject", policy: "basic.api",
+    capacity: 10, windowSeconds: 1, cost: 1,
+  };
+  for (const reply of [
+    [2, 9, 1, 0], [1, 11, 1, 0], [1, 9, 1, 2],
+    [1, 9, 1, 1], [0, 9, 1, 0], [1, "9", 1, 0],
+    [1, null, 1, 0], [1, 9, -1, 0],
+  ]) {
+    client.reply = reply;
+    await assert.rejects(store.consume([charge]), /Invalid Redis/);
+  }
+  const tiny = createRedisRateLimitStore(createRedisConnection({ client }), {
+    maxCharges: 1,
+  });
+  await assert.rejects(tiny.consume([charge, charge]), /maxCharges/);
+  assert.throws(() => createRedisRateLimitStore(
+    createRedisConnection({ client }), { maxCharges: 0 },
+  ), /positive/);
 });

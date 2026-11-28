@@ -12,8 +12,14 @@ node-redis may send `HELLO` (protocol negotiation and optional authentication),
 `AUTH` (credential authentication), `SELECT` (logical database selection), and
 `CLIENT SETINFO` (best-effort library identity). Replies are status/map replies
 or Redis errors. Authentication, protocol, and database-selection errors reject
-`open()`; there is no fail-open path. Connection retries are governed by the
-client's defaults until explicit reconnect options are added to this API.
+open(); there is no fail-open path. Owned clients disable offline queuing and
+background reconnection. connectTimeoutMs defaults to 5,000 ms. A later open()
+can establish a new connection after failure, but no script is retried.
+commandTimeoutMs defaults to 5,000 ms for wrapper EVAL and PING; the wrapper
+admits at most maxPendingCommands operations (default 1,000). Owned driver
+queues are also bounded, with a minimum of 16 slots to permit handshake traffic.
+Injected client configuration remains application-owned. A timed-out injected
+operation keeps its wrapper slot until underlying work settles.
 
 Never log a connection URL, username, password, or raw connection error that
 could contain them. An application-injected client may have performed other
@@ -42,26 +48,17 @@ Wire example:
 
 ## `connection.close`
 
-- Direction: package to Redis, with one reply from Redis.
-- Trigger: `RedisConnection.close()` for a package-owned open client.
-- Command: `QUIT`. Redis 7.2 deprecated the command, but node-redis still uses
-  it for graceful connection shutdown and supports current Redis releases.
-- Keys and arguments: none.
-- Reply: normally `OK` followed by connection closure. Errors reject `close()`;
-  the local client is then destroyed so a failed graceful close cannot leave an
-  owned socket running.
-- Ownership: never sent for an application-owned injected client. Repeated
-  `close()` calls are local no-ops.
-- Tests: `test/connection.test.ts` verifies injected-client ownership. The
-  package-owned lifecycle is also exercised by the conditional real Redis
-  harness.
-
-Wire example:
-
-```text
-> QUIT
-< OK
-```
+- Trigger: explicit close() on the shared connection
+- Redis traffic: none; no QUIT command or reply is required
+- Ownership: owned transports are destroyed immediately; injected clients are
+  never destroyed or quit
+- Lifecycle: pending wrapper waits reject, future opens reject, and repeated
+  calls share the same closing promise
+- Ordering: close the Filament app before its shared Redis connection
+- Ambiguity: destruction cannot roll back an already executed script; failures
+  never trigger an automatic script retry
+- Tests: connection unit tests and the dropped-reply TCP proxy test cover
+  ownership, opening/closing races, pending waits and stalled transports
 
 ## Key formats (no Redis traffic)
 
@@ -94,6 +91,24 @@ logical-key-segments>`. The raw subject is SHA-256 hashed for the Redis Cluster
   milliseconds, and request cost. The server's `TIME` selects the fixed window.
 - Stored hash fields: `count` (consumed integer units) and `reset` (Unix epoch
   milliseconds). The key expires with `PEXPIREAT` at the window boundary.
+- Bounds: maxCharges defaults to 4,096; an oversized batch is rejected before
+  Redis traffic. Stored count/reset fields must be non-negative safe integers;
+  malformed fields reject before quota writes. Reply flags must be exact 0/1,
+  remaining counts must not exceed capacity, and allowed/violated flags must
+  agree. The key format and stored fields are unchanged.
+- Lazy expiry: each named counter whose reset is at or before server time is
+  treated as empty, even if the hash remains physically present. Accepted
+  batches overwrite that state and attach the new absolute TTL. Rejections
+  do not create keys, refresh TTLs or persist lazy resets. Physical reclamation
+  belongs to Redis; the Node adapter sends no cleanup scans or timer traffic.
+- Work: the script reads and evaluates only its supplied keys, then writes
+  only if all limits allow the batch. It does not enumerate the database.
+  Large batches still execute atomically and occupy Redis for their duration.
+- Input validation: capacity, cost and window seconds must be positive safe
+  integers; converted window milliseconds must also be safe. Repeated derived
+  counter keys are rejected before opening the connection or sending EVAL.
+  Quota comparisons use subtraction before addition to avoid overflowing a
+  valid capacity during a denied charge. No key or record migration is needed.
 - Reply: `[allowed, remaining, resetSeconds, violated, ...]`, with one triple
   per input key. All values are non-negative integers; malformed replies fail
   closed. No partition key or subject is returned.
@@ -107,9 +122,14 @@ logical-key-segments>`. The raw subject is SHA-256 hashed for the Redis Cluster
 - Tests: `test/rate-limit-store.test.ts` proves reply mapping, one hash tag,
   argument encoding, cross-subject rejection, and malformed-reply failure. The
   conditional suite passes concurrent atomic accounting and expiry against
-  Redis 6.2.23. Reconnect, ambiguous-failure, and cluster-deployment tests
-  remain required before this adapter is advertised as
-  distributed-production-ready.
+  Redis 6.2.23. The beta topology is one primary: dropped replies, stalled
+  responses, later-call reconnection, bounded admission and simultaneous
+  connections are tested. Cluster/Sentinel routing and failover guarantees
+  remain outside the beta scope. Additional real-server tests cover stale
+  persisted state without TTL, Redis-owned window expiry, denied batches not
+  creating uncharged keys, and a 1,000-counter batch. Test-only setup/inspection
+  uses HSET, PTTL, EXISTS and DEL through EVAL on unique disposable keys;
+  those commands are not additional production adapter traffic.
 
 ## Idempotency: `lease-record-v1`
 
